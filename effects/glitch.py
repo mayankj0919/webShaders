@@ -13,8 +13,8 @@ class GlitchEffect(Effect):
 
     def __init__(self, engine):
         super().__init__(
-            name="DIGITAL GLITCH",
-            accent_color=(80, 255, 80),  # Neon green (BGR)
+            name="FROSTED GLASS",
+            accent_color=(255, 200, 100),  # Icy blue (BGR)
             shader_name="glitch",
             engine=engine,
         )

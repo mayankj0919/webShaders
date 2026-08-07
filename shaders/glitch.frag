@@ -1,75 +1,53 @@
 #version 330 core
-
-// Digital Glitch — CRT/VHS distortion on webcam texture
-// Samples tex0 with RGB channel separation, scanlines, block displacement
-
 uniform float iTime;
 uniform vec2 iResolution;
 uniform sampler2D tex0;
-
 in vec2 fragCoord;
 out vec4 fragColor;
 
-// Pseudo-random hash
-float hash(float n) {
-    return fract(sin(n) * 43758.5453123);
+// 2D Hash
+vec2 hash(vec2 p) {
+    p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+    return -1.0 + 2.0 * fract(sin(p) * 43758.5453123);
 }
 
-float hash2(vec2 p) {
-    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+// Simplex noise
+float noise(vec2 p) {
+    const float K1 = 0.366025404;
+    const float K2 = 0.211324865;
+    vec2 i = floor(p + (p.x + p.y) * K1);
+    vec2 a = p - i + (i.x + i.y) * K2;
+    float m = step(a.y, a.x); 
+    vec2 o = vec2(m, 1.0 - m);
+    vec2 b = a - o + K2;
+    vec2 c = a - 1.0 + 2.0 * K2;
+    vec3 h = max(0.5 - vec3(dot(a,a), dot(b,b), dot(c,c)), 0.0);
+    vec3 n = h * h * h * h * vec3(dot(a, hash(i)), dot(b, hash(i + o)), dot(c, hash(i + 1.0)));
+    return dot(n, vec3(70.0));
 }
 
 void main() {
     vec2 uv = fragCoord;
-
-    // --- Glitch intensity (random bursts keyed to fractional time) ---
-    float glitchSeed = floor(iTime * 5.0);
-    float glitchRand = hash(glitchSeed);
-    float intensity = step(0.3, glitchRand) * hash(glitchSeed + 1.0);
-
-    // --- Block displacement ---
-    // Divide screen into horizontal strips; hash decides per-strip x-offset
-    float blockCount = 20.0;
-    float stripId = floor(uv.y * blockCount);
-    float stripHash = hash(stripId + glitchSeed * 7.0);
-    float blockActive = step(0.6, intensity) * step(0.5, stripHash);
-    float blockShift = (stripHash - 0.5) * 0.15 * blockActive * intensity;
-    vec2 blockUv = uv + vec2(blockShift, 0.0);
-
-    // --- RGB channel separation ---
-    float shift = intensity * 0.02;
-    float r = texture(tex0, clamp(blockUv + vec2(shift, 0.0), 0.0, 1.0)).r;
-    float g = texture(tex0, clamp(blockUv + vec2(0.0, shift * 0.5), 0.0, 1.0)).g;
-    float b = texture(tex0, clamp(blockUv - vec2(shift, 0.0), 0.0, 1.0)).b;
+    
+    // Create animated wavy distortion (refraction)
+    float n1 = noise(uv * 4.0 + iTime * 0.5);
+    float n2 = noise(uv * 6.0 - iTime * 0.4);
+    vec2 distortion = vec2(n1, n2) * 0.05;
+    
+    // Chromatic aberration (RGB shift) during refraction
+    float r = texture(tex0, clamp(uv + distortion + vec2(0.015, 0.0), 0.0, 1.0)).r;
+    float g = texture(tex0, clamp(uv + distortion, 0.0, 1.0)).g;
+    float b = texture(tex0, clamp(uv + distortion - vec2(0.015, 0.0), 0.0, 1.0)).b;
     vec3 color = vec3(r, g, b);
-
-    // --- Scanlines (darken every 3rd pixel row) ---
-    float scanline = 1.0 - 0.08 * step(mod(gl_FragCoord.y + iTime * 60.0, 3.0), 1.0);
-    color *= scanline;
-
-    // --- Color inversion flash ---
-    float flashSeed = floor(iTime * 10.0);
-    float flashChance = hash(flashSeed + 42.0);
-    if (intensity > 0.7 && flashChance > 0.85) {
-        // Invert a horizontal band
-        float bandCenter = hash(flashSeed + 99.0);
-        float bandHalf = 0.08 + hash(flashSeed + 77.0) * 0.1;
-        float inBand = step(abs(uv.y - bandCenter), bandHalf);
-        color = mix(color, 1.0 - color, inBand);
-    }
-
-    // --- Noise grain ---
-    float noise = (hash2(uv * iResolution + iTime * 100.0) - 0.5) * intensity * 0.15;
-    color += noise;
-
-    // --- Subtle green tint ---
-    color.g += 0.02;
-
-    // --- CRT vignette ---
+    
+    // Add a glossy glass highlight
+    float highlight = smoothstep(0.2, 0.6, n1 * n2 + 0.2);
+    color += vec3(0.3, 0.5, 0.6) * highlight;
+    
+    // Subtle darkening at edges
     vec2 center = uv - 0.5;
     float dist = length(center * vec2(1.0, iResolution.y / iResolution.x));
-    float vignette = smoothstep(0.9, 0.4, dist);
-    color *= mix(0.3, 1.0, vignette);
-
-    fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+    color *= smoothstep(0.9, 0.4, dist);
+    
+    fragColor = vec4(color, 1.0);
 }
