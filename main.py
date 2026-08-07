@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from hand_tracker import HandTracker, PINCH_NONE
+from shader_engine import ShaderEngine
 from effects import create_effects
 from window_renderer import (
     warp_effect_into_window,
@@ -39,8 +40,9 @@ def main():
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
     # Initialize components
+    engine = ShaderEngine()
     tracker = HandTracker()
-    effects = create_effects()
+    effects = create_effects(engine)
 
     # Window setup
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
@@ -146,6 +148,7 @@ def main():
                 cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_NORMAL)
 
     # Cleanup
+    engine.release()
     tracker.release()
     cap.release()
     cv2.destroyAllWindows()

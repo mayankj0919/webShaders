@@ -1,7 +1,7 @@
 """
 effects/__init__.py — Effect registry.
 
-Maps pinch types to their corresponding visual effects.
+Maps pinch types to their corresponding GPU-accelerated visual effects.
 """
 
 from hand_tracker import PINCH_INDEX, PINCH_MIDDLE, PINCH_RING
@@ -10,10 +10,15 @@ from .glitch import GlitchEffect
 from .thermal import ThermalEffect
 
 
-def create_effects():
-    """Create and return the effect registry mapping pinch types to effects."""
+def create_effects(engine):
+    """
+    Create and return the effect registry mapping pinch types to effects.
+
+    Args:
+        engine: ShaderEngine instance for GPU rendering.
+    """
     return {
-        PINCH_INDEX: PlasmaEffect(),
-        PINCH_MIDDLE: GlitchEffect(),
-        PINCH_RING: ThermalEffect(),
+        PINCH_INDEX: PlasmaEffect(engine),
+        PINCH_MIDDLE: GlitchEffect(engine),
+        PINCH_RING: ThermalEffect(engine),
     }
