@@ -17,7 +17,6 @@ import numpy as np
 from hand_tracker import HandTracker, PINCH_NONE
 from effects import create_effects
 from window_renderer import (
-    compute_window_corners,
     warp_effect_into_window,
     extract_window_region,
     draw_corner_ui,
@@ -91,17 +90,14 @@ def main():
         # Get latest results
         hand_data = tracker.get_results(frame.shape)
 
-        pinch_type = hand_data["pinch_type"]
+        active_effect = hand_data["active_effect"]
+        corners_list = hand_data["corners"]
 
-        if pinch_type != PINCH_NONE and hand_data["left_point"] and hand_data["right_point"]:
-            effect = effects[pinch_type]
+        if active_effect != PINCH_NONE and corners_list is not None:
+            effect = effects[active_effect]
 
-            # Compute window corners from hand positions
-            corners = compute_window_corners(
-                hand_data["left_point"],
-                hand_data["right_point"],
-                frame.shape,
-            )
+            # Convert corner list to numpy array for rendering
+            corners = np.array(corners_list, dtype=np.float32)
 
             # Calculate effect dimensions from corners
             tl, tr, br, bl = corners

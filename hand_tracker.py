@@ -3,7 +3,14 @@ hand_tracker.py — MediaPipe hand detection + pinch gesture classification.
 
 Uses MediaPipe Tasks API (v1.0+) with LIVE_STREAM mode for real-time
 hand landmark detection. Classifies pinch type (index/middle/ring) and
-returns smoothed pinch midpoint coordinates for window rendering.
+returns individual fingertip positions for window corners.
+
+Behavior:
+  - Pinch both hands with the same finger to ACTIVATE an effect
+  - Once active, the window follows the 4 fingertips (thumb + active finger per hand)
+  - Effect persists after releasing the pinch (follows fingertips)
+  - Pinch a DIFFERENT finger pair to SWITCH effects
+  - Window disappears only when hands are lost
 """
 
 import math
@@ -24,6 +31,13 @@ PINCH_INDEX = "index"
 PINCH_MIDDLE = "middle"
 PINCH_RING = "ring"
 
+# Map pinch type to the fingertip landmark index
+PINCH_TO_TIP = {
+    PINCH_INDEX: INDEX_TIP,
+    PINCH_MIDDLE: MIDDLE_TIP,
+    PINCH_RING: RING_TIP,
+}
+
 # Distance threshold (normalized coords) to consider a pinch active
 PINCH_THRESHOLD = 0.06
 
@@ -34,15 +48,33 @@ SMOOTH_ALPHA = 0.35
 MODEL_PATH = "hand_landmarker.task"
 
 
+def _smooth_point(new_pt, prev_pt, alpha=SMOOTH_ALPHA):
+    """Apply exponential moving average smoothing to a point."""
+    if prev_pt is None:
+        return new_pt
+    sx = int(alpha * new_pt[0] + (1 - alpha) * prev_pt[0])
+    sy = int(alpha * new_pt[1] + (1 - alpha) * prev_pt[1])
+    return (sx, sy)
+
+
 class HandTracker:
-    """Tracks two hands and detects pinch gestures with smoothed positions."""
+    """
+    Tracks two hands and detects pinch gestures.
+
+    Returns 4 fingertip positions (thumb + active finger per hand) that
+    define the window corners. Remembers the active effect after pinch release.
+    """
 
     def __init__(self):
         self._latest_result = None
         self._result_lock = threading.Lock()
 
-        # Smoothed pinch points per hand: {"Left": (x, y), "Right": (x, y)}
-        self._smooth_points = {"Left": None, "Right": None}
+        # Currently active effect (persists after pinch release)
+        self._active_effect = PINCH_NONE
+
+        # Smoothed fingertip positions: {key: (x, y)}
+        # Keys: "left_thumb", "left_finger", "right_thumb", "right_finger"
+        self._smooth = {}
 
         # Configure HandLandmarker with LIVE_STREAM mode
         base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
@@ -74,105 +106,122 @@ class HandTracker:
         self._landmarker.detect_async(mp_image, self._timestamp_ms)
         self._timestamp_ms += 33  # ~30fps timestamps
 
+    def _detect_pinch(self, landmarks_list):
+        """Detect which finger (if any) is pinching the thumb."""
+        thumb = landmarks_list[THUMB_TIP]
+        best_pinch = PINCH_NONE
+        best_dist = float("inf")
+
+        for pinch_type, tip_idx in PINCH_TO_TIP.items():
+            tip = landmarks_list[tip_idx]
+            dist = math.sqrt(
+                (thumb.x - tip.x) ** 2
+                + (thumb.y - tip.y) ** 2
+                + (thumb.z - tip.z) ** 2
+            )
+            if dist < PINCH_THRESHOLD and dist < best_dist:
+                best_pinch = pinch_type
+                best_dist = dist
+
+        return best_pinch
+
+    def _landmark_to_pixel(self, landmark, w, h):
+        """Convert a normalized landmark to pixel coordinates."""
+        return (int(landmark.x * w), int(landmark.y * h))
+
     def get_results(self, frame_shape):
         """
-        Process the latest detection results and return pinch data.
+        Process the latest detection results and return tracking data.
 
         Args:
             frame_shape: (height, width, channels) of the frame.
 
         Returns:
             dict with keys:
-                "left_pinch": PINCH_* constant
-                "right_pinch": PINCH_* constant
-                "left_point": (x, y) pixel coords or None
-                "right_point": (x, y) pixel coords or None
-                "pinch_type": the agreed-upon pinch type if both hands match, else PINCH_NONE
+                "active_effect": PINCH_* constant — the currently active effect
+                "corners": list of 4 (x,y) tuples [left_thumb, left_finger,
+                           right_finger, right_thumb] or None if no hands detected
+                "hands_detected": number of hands detected (0, 1, or 2)
         """
         h, w = frame_shape[:2]
 
         with self._result_lock:
             result = self._latest_result
 
-        hand_data = {
-            "Left": {"pinch": PINCH_NONE, "point": None},
-            "Right": {"pinch": PINCH_NONE, "point": None},
-        }
+        # Parse per-hand data
+        hands = {}  # label -> landmarks_list
+        pinches = {}  # label -> PINCH_* type
 
         if result and result.hand_landmarks and result.handedness:
             for landmarks_list, handedness_list in zip(
                 result.hand_landmarks, result.handedness
             ):
-                # handedness_list[0].category_name is "Left" or "Right"
-                label = handedness_list[0].category_name
+                label = handedness_list[0].category_name  # "Left" or "Right"
+                hands[label] = landmarks_list
+                pinches[label] = self._detect_pinch(landmarks_list)
 
-                thumb = landmarks_list[THUMB_TIP]
+        hands_detected = len(hands)
 
-                # Calculate distances to each fingertip
-                fingers = {
-                    PINCH_INDEX: landmarks_list[INDEX_TIP],
-                    PINCH_MIDDLE: landmarks_list[MIDDLE_TIP],
-                    PINCH_RING: landmarks_list[RING_TIP],
-                }
+        # If no hands, deactivate
+        if hands_detected == 0:
+            self._active_effect = PINCH_NONE
+            self._smooth.clear()
+            return {
+                "active_effect": PINCH_NONE,
+                "corners": None,
+                "hands_detected": 0,
+            }
 
-                best_pinch = PINCH_NONE
-                best_dist = float("inf")
-                best_mid = None
-
-                for pinch_type, tip in fingers.items():
-                    dist = math.sqrt(
-                        (thumb.x - tip.x) ** 2
-                        + (thumb.y - tip.y) ** 2
-                        + (thumb.z - tip.z) ** 2
-                    )
-                    if dist < PINCH_THRESHOLD and dist < best_dist:
-                        best_pinch = pinch_type
-                        best_dist = dist
-                        # Midpoint between thumb and finger tip in pixel coords
-                        best_mid = (
-                            int((thumb.x + tip.x) / 2 * w),
-                            int((thumb.y + tip.y) / 2 * h),
-                        )
-
-                # Apply smoothing
-                if best_mid is not None:
-                    prev = self._smooth_points.get(label)
-                    if prev is not None:
-                        sx = int(
-                            SMOOTH_ALPHA * best_mid[0]
-                            + (1 - SMOOTH_ALPHA) * prev[0]
-                        )
-                        sy = int(
-                            SMOOTH_ALPHA * best_mid[1]
-                            + (1 - SMOOTH_ALPHA) * prev[1]
-                        )
-                        best_mid = (sx, sy)
-                    self._smooth_points[label] = best_mid
-                else:
-                    self._smooth_points[label] = None
-
-                hand_data[label] = {"pinch": best_pinch, "point": best_mid}
-
-        # Determine agreed pinch type (both hands must match)
-        left = hand_data["Left"]
-        right = hand_data["Right"]
-
+        # Check if both hands are pinching the same finger → activate/switch
         if (
-            left["pinch"] != PINCH_NONE
-            and left["pinch"] == right["pinch"]
-            and left["point"] is not None
-            and right["point"] is not None
+            "Left" in pinches
+            and "Right" in pinches
+            and pinches["Left"] != PINCH_NONE
+            and pinches["Left"] == pinches["Right"]
         ):
-            pinch_type = left["pinch"]
-        else:
-            pinch_type = PINCH_NONE
+            self._active_effect = pinches["Left"]
 
+        # If we have an active effect and both hands are visible, track fingertips
+        if self._active_effect != PINCH_NONE and "Left" in hands and "Right" in hands:
+            finger_tip_idx = PINCH_TO_TIP[self._active_effect]
+
+            # Get raw fingertip positions
+            left_lm = hands["Left"]
+            right_lm = hands["Right"]
+
+            raw_lt = self._landmark_to_pixel(left_lm[THUMB_TIP], w, h)
+            raw_lf = self._landmark_to_pixel(left_lm[finger_tip_idx], w, h)
+            raw_rt = self._landmark_to_pixel(right_lm[THUMB_TIP], w, h)
+            raw_rf = self._landmark_to_pixel(right_lm[finger_tip_idx], w, h)
+
+            # Smooth all 4 points
+            lt = _smooth_point(raw_lt, self._smooth.get("left_thumb"))
+            lf = _smooth_point(raw_lf, self._smooth.get("left_finger"))
+            rt = _smooth_point(raw_rt, self._smooth.get("right_thumb"))
+            rf = _smooth_point(raw_rf, self._smooth.get("right_finger"))
+
+            self._smooth["left_thumb"] = lt
+            self._smooth["left_finger"] = lf
+            self._smooth["right_thumb"] = rt
+            self._smooth["right_finger"] = rf
+
+            # Arrange as corners:
+            # The finger tips are typically above the thumbs, so:
+            #   left_finger = top-left,  right_finger = top-right
+            #   left_thumb  = bottom-left, right_thumb = bottom-right
+            corners = [lf, rf, rt, lt]  # TL, TR, BR, BL
+
+            return {
+                "active_effect": self._active_effect,
+                "corners": corners,
+                "hands_detected": hands_detected,
+            }
+
+        # Active effect but only one hand visible — keep effect, no window
         return {
-            "left_pinch": left["pinch"],
-            "right_pinch": right["pinch"],
-            "left_point": left["point"],
-            "right_point": right["point"],
-            "pinch_type": pinch_type,
+            "active_effect": self._active_effect,
+            "corners": None,
+            "hands_detected": hands_detected,
         }
 
     def release(self):
